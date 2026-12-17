@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -29,8 +30,25 @@ const (
 	sessionTTL    = 8 * time.Hour
 	stateTTL      = 10 * time.Minute
 
+	// loginCookiePrefix names the cookie that ties an OAuth state to the browser
+	// that started the login. Each login gets its own (see loginCookieName), so
+	// several tabs can log in at once. The __Host- prefix makes browsers reject
+	// copies set from sibling subdomains, where PR-authored code runs.
+	loginCookiePrefix = "__Host-suprcow_login_"
+
 	// AuthPathPrefix is the (ungated) route prefix for the OAuth endpoints.
 	AuthPathPrefix = "/_suprcow/auth/"
+)
+
+// purpose names what a signed token is for. It is part of the MAC, so a token
+// minted for one purpose never verifies as another. Without it the OAuth state,
+// which anyone can obtain from the ungated login endpoint, would also pass as a
+// session.
+type purpose string
+
+const (
+	purposeSession purpose = "session"
+	purposeState   purpose = "state"
 )
 
 // Options configures the GitHub gate.
@@ -118,11 +136,21 @@ func (g *GitHub) Handlers() http.Handler {
 }
 
 func (g *GitHub) handleLogin(w http.ResponseWriter, r *http.Request) {
+	// The login cookie is host-only, so it must be set where the callback lands.
+	if !g.onControlHost(r) {
+		http.Redirect(w, r, g.authBaseURL+AuthPathPrefix+"login?"+r.URL.RawQuery, http.StatusFound)
+		return
+	}
 	ret := r.URL.Query().Get("return")
 	if !g.safeReturn(ret) {
 		ret = g.authBaseURL + "/"
 	}
-	state := g.sign(mustJSON(oauthState{Return: ret, Exp: time.Now().Add(stateTTL).Unix(), Nonce: nonce()}))
+	n := nonce()
+	http.SetCookie(w, &http.Cookie{
+		Name: loginCookieName(n), Value: n, Path: "/", MaxAge: int(stateTTL.Seconds()),
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+	})
+	state := g.sign(purposeState, mustJSON(oauthState{Return: ret, Exp: time.Now().Add(stateTTL).Unix(), Nonce: n}))
 	// GitHub App user-to-server OAuth: no scopes — access is governed by the
 	// App's installation and the user's own repo access.
 	q := url.Values{
@@ -134,7 +162,7 @@ func (g *GitHub) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *GitHub) handleCallback(w http.ResponseWriter, r *http.Request) {
-	payload, ok := g.verify(r.URL.Query().Get("state"))
+	payload, ok := g.verify(purposeState, r.URL.Query().Get("state"))
 	if !ok {
 		http.Error(w, "invalid state", http.StatusBadRequest)
 		return
@@ -142,6 +170,10 @@ func (g *GitHub) handleCallback(w http.ResponseWriter, r *http.Request) {
 	var st oauthState
 	if err := json.Unmarshal(payload, &st); err != nil || time.Now().Unix() > st.Exp || !g.safeReturn(st.Return) {
 		http.Error(w, "expired or invalid state", http.StatusBadRequest)
+		return
+	}
+	if c, err := r.Cookie(loginCookieName(st.Nonce)); err != nil || st.Nonce == "" || !hmac.Equal([]byte(c.Value), []byte(st.Nonce)) {
+		http.Error(w, "this login was not started in this browser, or it expired; open the preview again", http.StatusBadRequest)
 		return
 	}
 
@@ -165,6 +197,10 @@ func (g *GitHub) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	http.SetCookie(w, &http.Cookie{
+		Name: loginCookieName(st.Nonce), Value: "", Path: "/",
+		MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+	})
 	g.setSession(w, login)
 	http.Redirect(w, r, st.Return, http.StatusFound)
 }
@@ -279,7 +315,7 @@ type oauthState struct {
 }
 
 func (g *GitHub) setSession(w http.ResponseWriter, login string) {
-	val := g.sign(mustJSON(sessionData{Login: login, Exp: time.Now().Add(sessionTTL).Unix()}))
+	val := g.sign(purposeSession, mustJSON(sessionData{Login: login, Exp: time.Now().Add(sessionTTL).Unix()}))
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: val, Path: "/", Domain: g.cookieDomain,
 		Expires: time.Now().Add(sessionTTL), HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
@@ -291,24 +327,30 @@ func (g *GitHub) readSession(r *http.Request) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	payload, ok := g.verify(c.Value)
+	payload, ok := g.verify(purposeSession, c.Value)
 	if !ok {
 		return "", false
 	}
 	var s sessionData
-	if err := json.Unmarshal(payload, &s); err != nil || time.Now().Unix() > s.Exp {
+	if err := json.Unmarshal(payload, &s); err != nil || s.Login == "" || time.Now().Unix() > s.Exp {
 		return "", false
 	}
 	return s.Login, true
 }
 
-func (g *GitHub) sign(payload []byte) string {
+func (g *GitHub) mac(p purpose, payload []byte) []byte {
 	mac := hmac.New(sha256.New, g.key)
+	mac.Write([]byte(p))
+	mac.Write([]byte{0}) // unambiguous purpose/payload boundary
 	mac.Write(payload)
-	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return mac.Sum(nil)
 }
 
-func (g *GitHub) verify(token string) ([]byte, bool) {
+func (g *GitHub) sign(p purpose, payload []byte) string {
+	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(g.mac(p, payload))
+}
+
+func (g *GitHub) verify(p purpose, token string) ([]byte, bool) {
 	parts := strings.SplitN(token, ".", 2)
 	if len(parts) != 2 {
 		return nil, false
@@ -321,9 +363,7 @@ func (g *GitHub) verify(token string) ([]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
-	mac := hmac.New(sha256.New, g.key)
-	mac.Write(payload)
-	if !hmac.Equal(sig, mac.Sum(nil)) {
+	if !hmac.Equal(sig, g.mac(p, payload)) {
 		return nil, false
 	}
 	return payload, true
@@ -352,7 +392,47 @@ func (g *GitHub) renderForbidden(w http.ResponseWriter, login string) {
 		htmlEscape(login), htmlEscape(g.owner), htmlEscape(g.name), AuthPathPrefix)
 }
 
+// StripCookies removes suprcow's own cookies from a request's headers, leaving
+// the app's cookies byte-for-byte intact. Preview containers run PR-authored
+// code, which must not see a credential that opens other previews.
+func StripCookies(h http.Header) {
+	lines := h.Values("Cookie")
+	if len(lines) == 0 {
+		return
+	}
+	var kept []string
+	for _, line := range lines {
+		for _, part := range strings.Split(line, ";") {
+			part = strings.TrimSpace(part)
+			name, _, _ := strings.Cut(part, "=")
+			if part == "" || isGateCookie(strings.TrimSpace(name)) {
+				continue
+			}
+			kept = append(kept, part)
+		}
+	}
+	h.Del("Cookie")
+	if len(kept) > 0 {
+		h.Set("Cookie", strings.Join(kept, "; "))
+	}
+}
+
+func isGateCookie(name string) bool { return name == sessionCookie }
+
 // --- helpers ---
+
+// onControlHost reports whether a request came in on the OAuth control host.
+func (g *GitHub) onControlHost(r *http.Request) bool {
+	u, err := url.Parse(g.authBaseURL)
+	if err != nil {
+		return false
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host == u.Hostname()
+}
 
 func currentURL(r *http.Request) string {
 	// Previews are always served over https (Caddy terminates TLS upstream).
@@ -370,6 +450,11 @@ func splitRepo(s string) (owner, name string, err error) {
 		return "", "", fmt.Errorf("auth: cannot parse owner/name from repo %q", s)
 	}
 	return parts[len(parts)-2], parts[len(parts)-1], nil
+}
+
+// loginCookieName is the cookie for one login, told apart by part of its nonce.
+func loginCookieName(nonce string) string {
+	return loginCookiePrefix + nonce[:min(8, len(nonce))]
 }
 
 func nonce() string {

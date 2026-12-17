@@ -150,6 +150,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 func (s *Server) proxyTo(w http.ResponseWriter, r *http.Request, pr int, service string, port int) {
 	target := &url.URL{Scheme: "http", Host: s.mgr.ServiceTarget(pr, service, port)}
 	rp := httputil.NewSingleHostReverseProxy(target)
+	director := rp.Director
+	rp.Director = func(out *http.Request) {
+		director(out)
+		auth.StripCookies(out.Header)
+	}
 	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
 		log.Printf("proxy pr=%d service=%s: %v", pr, service, err)
 		s.trigger(pr)

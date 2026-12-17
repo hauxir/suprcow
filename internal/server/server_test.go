@@ -80,6 +80,28 @@ func TestRouteUnknownPR(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestProxyHidesSessionCookieFromPreview(t *testing.T) {
+	srv, _ := testServer(t)
+	old := http.DefaultTransport
+	defer func() { http.DefaultTransport = old }()
+	var got string
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		got = r.Header.Get("Cookie")
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "http://pr-1.preview.test/", nil)
+	req.Header.Set("Cookie", "suprcow_session=abc.def; app=1")
+	srv.proxyTo(httptest.NewRecorder(), req, 1, "web", 80)
+	if got != "app=1" {
+		t.Fatalf("upstream saw Cookie %q, want %q", got, "app=1")
+	}
+}
+
 func sign(body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
