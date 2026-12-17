@@ -132,6 +132,9 @@ func cmdServe(args []string) int {
 		log.Printf("WARNING: access gate DISABLED — previews are open to anyone who can reach them")
 	} else {
 		log.Printf("access gate: GitHub, allow=%s (previews require repo access)", cfg.Auth.Allow)
+		if cfg.Auth.ShareLinks {
+			log.Printf("share links: enabled — members can give outsiders expiring access to a single PR")
+		}
 	}
 
 	srv, err := server.New(server.Options{

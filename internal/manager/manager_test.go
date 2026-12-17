@@ -514,3 +514,25 @@ func TestPushFlipFullToLiteRebuilds(t *testing.T) {
 		t.Fatal("expected env to be lite after the flip")
 	}
 }
+
+func TestCloseEndsShares(t *testing.T) {
+	now := time.Now()
+	m, _, _ := newTestManager(t, 100, &now)
+	ctx := context.Background()
+
+	_ = m.Notify(ctx, 5, "b", "s", "opened")
+	id, err := m.EnsureShareID(5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := m.EnsureShareID(5); again != id {
+		t.Fatalf("share ID changed without a revoke: %q then %q", id, again)
+	}
+	if err := m.Notify(ctx, 5, "b", "s", "closed"); err != nil {
+		t.Fatal(err)
+	}
+	_ = m.Notify(ctx, 5, "b", "s", "reopened")
+	if got, ok := m.ShareID(5); ok {
+		t.Fatalf("share ID %q survived close and reopen", got)
+	}
+}

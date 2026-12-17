@@ -80,6 +80,8 @@ type Manager struct {
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+
+	shareMu sync.Mutex // serializes share ID changes; never held during a spawn
 }
 
 // New constructs a Manager.
@@ -528,6 +530,12 @@ func (m *Manager) ReapIdle(ctx context.Context) error {
 
 // Teardown removes a PR's containers, volumes, worktree, and state record.
 func (m *Manager) Teardown(ctx context.Context, pr int) error {
+	// Cut guests off first: the lock below may wait minutes for a spawn, and
+	// compose down can fail.
+	if err := m.RevokeShares(pr); err != nil {
+		return fmt.Errorf("revoke shares: %w", err)
+	}
+
 	l := m.lockFor(pr)
 	l.Lock()
 	defer l.Unlock()
@@ -545,7 +553,12 @@ func (m *Manager) Teardown(ctx context.Context, pr int) error {
 	if err := m.repo.Remove(ctx, pr); err != nil {
 		return fmt.Errorf("remove worktree: %w", err)
 	}
-	return m.store.Delete(m.project, pr)
+	if err := m.store.Delete(m.project, pr); err != nil {
+		return err
+	}
+	// Again, in case a link was created while we were tearing down; it must not
+	// come back to life if the PR is reopened.
+	return m.RevokeShares(pr)
 }
 
 // Get returns a snapshot of an env's state for the router/UI.

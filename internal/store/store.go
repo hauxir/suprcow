@@ -15,6 +15,17 @@ type Store interface {
 	Delete(project string, pr int) error
 	// List returns all known environments.
 	List() ([]*env.Environment, error)
+
+	// Share IDs live apart from environment records: a spawn holds its record
+	// for minutes and writes it back, which would undo a concurrent revoke.
+
+	// GetShareID returns the PR's current share ID, or "" if it has none.
+	GetShareID(project string, pr int) (string, error)
+	// PutShareID sets the PR's share ID.
+	PutShareID(project string, pr int, id string) error
+	// DeleteShareID removes the PR's share ID (no-op if absent).
+	DeleteShareID(project string, pr int) error
+
 	// Close releases resources.
 	Close() error
 }

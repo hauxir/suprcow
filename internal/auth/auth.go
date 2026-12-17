@@ -42,6 +42,7 @@ type purpose string
 const (
 	purposeSession purpose = "session"
 	purposeState   purpose = "state"
+	purposeShare   purpose = "share"
 )
 
 // Options configures the GitHub gate.
@@ -69,6 +70,7 @@ type GitHub struct {
 	clientSecret string
 	key          []byte
 	http         *http.Client
+	shares       *shares // nil unless share links are enabled
 }
 
 // NewGitHub builds a gate. It returns (nil, nil) when ClientID is empty, so
@@ -114,9 +116,18 @@ func (g *GitHub) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		login := g.authBaseURL + AuthPathPrefix + "login?return=" + url.QueryEscape(currentURL(r))
-		http.Redirect(w, r, login, http.StatusFound)
+		if ctx, done, ok := g.guestContext(r); ok {
+			defer done()
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+		g.redirectToLogin(w, r)
 	})
+}
+
+func (g *GitHub) redirectToLogin(w http.ResponseWriter, r *http.Request) {
+	login := g.authBaseURL + AuthPathPrefix + "login?return=" + url.QueryEscape(currentURL(r))
+	http.Redirect(w, r, login, http.StatusFound)
 }
 
 // Handlers serves the OAuth endpoints under AuthPathPrefix.
@@ -392,7 +403,9 @@ func StripCookies(h http.Header) {
 	}
 }
 
-func isGateCookie(name string) bool { return name == sessionCookie }
+func isGateCookie(name string) bool {
+	return name == sessionCookie || strings.HasPrefix(name, guestCookiePrefix)
+}
 
 // --- helpers ---
 

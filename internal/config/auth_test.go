@@ -47,6 +47,24 @@ auth:
 	}
 }
 
+func TestShareLinksOptIn(t *testing.T) {
+	const base = "repo: a/b\nexpose:\n  - { service: web, subdomain: \"pr-{n}\", port: 80 }\n"
+	off, err := Parse([]byte(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off.Auth.ShareLinks {
+		t.Error("share_links should default to off")
+	}
+	on, err := Parse([]byte(base + "auth:\n  share_links: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !on.Auth.ShareLinks || !on.AuthEnabled() {
+		t.Error("share_links: true should enable links and keep the gate on")
+	}
+}
+
 func TestAuthInvalidAllow(t *testing.T) {
 	_, err := Parse([]byte(`
 repo: github.com/me/app

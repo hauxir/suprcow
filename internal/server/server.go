@@ -49,7 +49,7 @@ func New(o Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{
+	s := &Server{
 		cfg:           o.Config,
 		mgr:           o.Manager,
 		matcher:       matcher,
@@ -57,7 +57,27 @@ func New(o Options) (*Server, error) {
 		webhookSecret: []byte(o.WebhookSecret),
 		auth:          o.Auth,
 		comment:       o.Comment,
-	}, nil
+	}
+	if s.auth != nil && o.Config.Auth != nil && o.Config.Auth.ShareLinks {
+		s.auth.EnableShares(auth.ShareOptions{
+			Store: s.mgr,
+			PRForHost: func(host string) (int, bool) {
+				_, pr, ok := s.resolveHost(host)
+				return pr, ok
+			},
+			PreviewURL: s.previewURL,
+		})
+	}
+	return s, nil
+}
+
+// resolveHost maps a request host to its expose rule and PR number.
+func (s *Server) resolveHost(host string) (config.ExposeRule, int, bool) {
+	sub, ok := strings.CutSuffix(stripPort(host), "."+s.baseDomain)
+	if !ok || sub == "" {
+		return config.ExposeRule{}, 0, false
+	}
+	return s.matcher.Match(sub)
 }
 
 // previewURL is the primary preview URL for a PR (the first exposed service).
@@ -100,6 +120,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(HookPath, s.handleGitHub)
 	if s.auth != nil {
 		mux.Handle(auth.AuthPathPrefix, s.auth.Handlers())
+		if s.auth.SharesEnabled() {
+			mux.Handle(auth.SharePath, s.auth.ShareHandlers())
+			mux.Handle(auth.SharePath+"/", s.auth.ShareHandlers())
+		}
 		mux.Handle("/", s.auth.Middleware(http.HandlerFunc(s.handleProxy)))
 	} else {
 		mux.HandleFunc("/", s.handleProxy)
@@ -110,13 +134,7 @@ func (s *Server) Handler() http.Handler {
 // handleProxy resolves the request host to a PR + service, ensures the stack is
 // up (lazily, in the background), and proxies once ready.
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
-	host := stripPort(r.Host)
-	sub, ok := strings.CutSuffix(host, "."+s.baseDomain)
-	if !ok || sub == "" {
-		http.NotFound(w, r)
-		return
-	}
-	rule, pr, ok := s.matcher.Match(sub)
+	rule, pr, ok := s.resolveHost(r.Host)
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -137,7 +155,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		s.renderWaiting(w, pr, "starting…", http.StatusServiceUnavailable)
 	case env.StatusError:
 		s.trigger(pr) // retry
-		s.renderWaiting(w, pr, "previous start failed; retrying: "+e.Message, http.StatusServiceUnavailable)
+		msg := "previous start failed; retrying"
+		if !auth.IsGuest(r.Context()) { // raw command output is for members only
+			msg += ": " + e.Message
+		}
+		s.renderWaiting(w, pr, msg, http.StatusServiceUnavailable)
 	default: // pending, stopped
 		s.trigger(pr)
 		s.renderWaiting(w, pr, "spinning up your environment…", http.StatusServiceUnavailable)

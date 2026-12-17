@@ -46,6 +46,25 @@ func testStore(t *testing.T, s Store) {
 	if _, ok, _ := s.Get("demo", 123); ok {
 		t.Fatal("expected deleted")
 	}
+
+	if id, err := s.GetShareID("demo", 123); err != nil || id != "" {
+		t.Fatalf("empty GetShareID = (%q,%v)", id, err)
+	}
+	if err := s.PutShareID("demo", 123, "abc"); err != nil {
+		t.Fatalf("PutShareID: %v", err)
+	}
+	if id, err := s.GetShareID("demo", 123); err != nil || id != "abc" {
+		t.Fatalf("GetShareID = (%q,%v), want abc", id, err)
+	}
+	if list, err := s.List(); err != nil || len(list) != 0 {
+		t.Fatalf("share IDs leaked into List: n=%d err=%v", len(list), err)
+	}
+	if err := s.DeleteShareID("demo", 123); err != nil {
+		t.Fatalf("DeleteShareID: %v", err)
+	}
+	if id, _ := s.GetShareID("demo", 123); id != "" {
+		t.Fatalf("share ID survived delete: %q", id)
+	}
 }
 
 func TestMemory(t *testing.T) { testStore(t, NewMemory()) }

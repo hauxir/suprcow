@@ -137,7 +137,7 @@ Open a PR, visit its URL, watch it boot.
 | `lite` | reduced stack variant for PRs whose diff stays within a subset of the repo (e.g. frontend-only) — see [Lite variant](#lite-variant-frontend-only-prs) |
 | `idle_timeout` | inactivity before a stack is stopped (volumes kept) |
 | `max_running` | hard cap on running stacks; LRU-evict beyond it |
-| `auth` | access gate (**on by default**): `disabled`, `provider`, `repo`, `allow` (`collaborators`/`org-members`), `org`, `cookie_domain` |
+| `auth` | access gate (**on by default**): `disabled`, `provider`, `repo`, `allow` (`collaborators`/`org-members`), `org`, `cookie_domain`, `share_links` (see [Sharing with outsiders](#sharing-with-outsiders)) |
 
 ### Template variables (in `inject` values/files)
 
@@ -331,6 +331,25 @@ auth:
   allow: collaborators   # default — anyone who can access the repo
   # allow: org-members   # alternatively, anyone in the org
 ```
+
+### Sharing with outsiders
+```yaml
+auth:
+  share_links: true      # off by default
+```
+
+This lets anyone who can open your previews give a client, designer, or tester
+access to **one PR**, without a GitHub account. Go to
+`https://suprcow.preview.example.com/_suprcow/share?pr=123`, choose an expiry (7
+days by default, 30 at most), and send the link it gives you. It covers all of
+that PR's subdomains and no other PR.
+
+Access ends when the link expires, the PR closes, or a member clicks **Revoke all
+links** on the same page. Revoking also cuts open connections, and applies to
+every link for that PR. suprcow logs who created and revoked links.
+
+Anyone holding the link can use it, and guests can use everything the preview
+exposes, including the shared backend in [lite mode](#lite-variant-frontend-only-prs).
 
 ### Opting out
 ```yaml
