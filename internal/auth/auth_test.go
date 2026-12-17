@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -99,6 +100,84 @@ func TestOAuthStateIsNotASession(t *testing.T) {
 		t.Fatal("OAuth state accepted as a session")
 	}
 }
+
+// A callback must complete only in the browser that started the login, or
+// someone could log a victim in under their own account.
+func TestCallbackBoundToBrowser(t *testing.T) {
+	g := testGate(t)
+	exchanged := 0
+	g.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		exchanged++
+		body := "{}"
+		switch r.URL.Path {
+		case "/login/oauth/access_token":
+			body = `{"access_token":"t"}`
+		case "/user":
+			body = `{"login":"octocat"}`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	const base = "https://suprcow.preview.example.com" + AuthPathPrefix
+	login := func(cookies ...*http.Cookie) (string, *http.Cookie) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, base+"login?return=https%3A%2F%2Fpr-1.preview.example.com%2F", nil)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		g.Handlers().ServeHTTP(rec, req)
+		loc, err := rec.Result().Location()
+		if err != nil || len(rec.Result().Cookies()) != 1 {
+			t.Fatalf("login: err=%v cookies=%v", err, rec.Result().Cookies())
+		}
+		return loc.Query().Get("state"), rec.Result().Cookies()[0]
+	}
+	callback := func(state string, cookies ...*http.Cookie) int {
+		req := httptest.NewRequest(http.MethodGet, base+"callback?code=c&state="+state, nil)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		g.Handlers().ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	state, cookie := login()
+	if cookie.Name != loginCookie || cookie.Domain != "" || cookie.Path != "/" || !cookie.Secure {
+		t.Fatalf("cookie breaks __Host- rules: %+v", cookie)
+	}
+	_, otherBrowser := login()
+	if code := callback(state); code != http.StatusBadRequest {
+		t.Errorf("no cookie: status %d, want 400", code)
+	}
+	if code := callback(state, otherBrowser); code != http.StatusBadRequest {
+		t.Errorf("another browser: status %d, want 400", code)
+	}
+	if exchanged != 0 {
+		t.Errorf("rejected callbacks reached GitHub %d times", exchanged)
+	}
+	secondTab, cookie := login(cookie)
+	for _, s := range []string{state, secondTab} {
+		if code := callback(s, cookie); code != http.StatusFound {
+			t.Errorf("same browser: status %d, want 302", code)
+		}
+	}
+}
+
+func TestLoginMovesToControlHost(t *testing.T) {
+	g := testGate(t)
+	rec := httptest.NewRecorder()
+	g.Handlers().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+		"https://pr-1.preview.example.com"+AuthPathPrefix+"login?return=x", nil))
+	want := "https://suprcow.preview.example.com" + AuthPathPrefix + "login?return=x"
+	if got := rec.Header().Get("Location"); got != want {
+		t.Fatalf("redirect = %q, want %q", got, want)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSessionWithoutLoginRejected(t *testing.T) {
 	g := testGate(t)
