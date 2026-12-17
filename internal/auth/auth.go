@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -28,6 +29,11 @@ const (
 	sessionCookie = "suprcow_session"
 	sessionTTL    = 8 * time.Hour
 	stateTTL      = 10 * time.Minute
+
+	// loginCookie ties an OAuth state to the browser that started the login. The
+	// __Host- prefix makes browsers reject copies set from sibling subdomains,
+	// where PR-authored code runs.
+	loginCookie = "__Host-suprcow_login"
 
 	// AuthPathPrefix is the (ungated) route prefix for the OAuth endpoints.
 	AuthPathPrefix = "/_suprcow/auth/"
@@ -129,11 +135,26 @@ func (g *GitHub) Handlers() http.Handler {
 }
 
 func (g *GitHub) handleLogin(w http.ResponseWriter, r *http.Request) {
+	// The login cookie is host-only, so it must be set where the callback lands.
+	if !g.onControlHost(r) {
+		http.Redirect(w, r, g.authBaseURL+AuthPathPrefix+"login?"+r.URL.RawQuery, http.StatusFound)
+		return
+	}
 	ret := r.URL.Query().Get("return")
 	if !g.safeReturn(ret) {
 		ret = g.authBaseURL + "/"
 	}
-	state := g.sign(purposeState, mustJSON(oauthState{Return: ret, Exp: time.Now().Add(stateTTL).Unix(), Nonce: nonce()}))
+	// Reuse the browser's value if it has one, so logins in several tabs don't
+	// invalidate each other.
+	n := nonce()
+	if c, err := r.Cookie(loginCookie); err == nil && c.Value != "" {
+		n = c.Value
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: loginCookie, Value: n, Path: "/", MaxAge: int(stateTTL.Seconds()),
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+	})
+	state := g.sign(purposeState, mustJSON(oauthState{Return: ret, Exp: time.Now().Add(stateTTL).Unix(), Nonce: n}))
 	// GitHub App user-to-server OAuth: no scopes — access is governed by the
 	// App's installation and the user's own repo access.
 	q := url.Values{
@@ -153,6 +174,10 @@ func (g *GitHub) handleCallback(w http.ResponseWriter, r *http.Request) {
 	var st oauthState
 	if err := json.Unmarshal(payload, &st); err != nil || time.Now().Unix() > st.Exp || !g.safeReturn(st.Return) {
 		http.Error(w, "expired or invalid state", http.StatusBadRequest)
+		return
+	}
+	if c, err := r.Cookie(loginCookie); err != nil || st.Nonce == "" || !hmac.Equal([]byte(c.Value), []byte(st.Nonce)) {
+		http.Error(w, "this login was not started in this browser, or it expired; open the preview again", http.StatusBadRequest)
 		return
 	}
 
@@ -395,6 +420,19 @@ func StripCookies(h http.Header) {
 func isGateCookie(name string) bool { return name == sessionCookie }
 
 // --- helpers ---
+
+// onControlHost reports whether a request came in on the OAuth control host.
+func (g *GitHub) onControlHost(r *http.Request) bool {
+	u, err := url.Parse(g.authBaseURL)
+	if err != nil {
+		return false
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host == u.Hostname()
+}
 
 func currentURL(r *http.Request) string {
 	// Previews are always served over https (Caddy terminates TLS upstream).
