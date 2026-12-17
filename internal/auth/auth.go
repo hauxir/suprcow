@@ -33,6 +33,17 @@ const (
 	AuthPathPrefix = "/_suprcow/auth/"
 )
 
+// purpose names what a signed token is for. It is part of the MAC, so a token
+// minted for one purpose never verifies as another. Without it the OAuth state,
+// which anyone can obtain from the ungated login endpoint, would also pass as a
+// session.
+type purpose string
+
+const (
+	purposeSession purpose = "session"
+	purposeState   purpose = "state"
+)
+
 // Options configures the GitHub gate.
 type Options struct {
 	Repo         string // "owner/name" or a github URL
@@ -122,7 +133,7 @@ func (g *GitHub) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !g.safeReturn(ret) {
 		ret = g.authBaseURL + "/"
 	}
-	state := g.sign(mustJSON(oauthState{Return: ret, Exp: time.Now().Add(stateTTL).Unix(), Nonce: nonce()}))
+	state := g.sign(purposeState, mustJSON(oauthState{Return: ret, Exp: time.Now().Add(stateTTL).Unix(), Nonce: nonce()}))
 	// GitHub App user-to-server OAuth: no scopes — access is governed by the
 	// App's installation and the user's own repo access.
 	q := url.Values{
@@ -134,7 +145,7 @@ func (g *GitHub) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *GitHub) handleCallback(w http.ResponseWriter, r *http.Request) {
-	payload, ok := g.verify(r.URL.Query().Get("state"))
+	payload, ok := g.verify(purposeState, r.URL.Query().Get("state"))
 	if !ok {
 		http.Error(w, "invalid state", http.StatusBadRequest)
 		return
@@ -279,7 +290,7 @@ type oauthState struct {
 }
 
 func (g *GitHub) setSession(w http.ResponseWriter, login string) {
-	val := g.sign(mustJSON(sessionData{Login: login, Exp: time.Now().Add(sessionTTL).Unix()}))
+	val := g.sign(purposeSession, mustJSON(sessionData{Login: login, Exp: time.Now().Add(sessionTTL).Unix()}))
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: val, Path: "/", Domain: g.cookieDomain,
 		Expires: time.Now().Add(sessionTTL), HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
@@ -291,24 +302,30 @@ func (g *GitHub) readSession(r *http.Request) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	payload, ok := g.verify(c.Value)
+	payload, ok := g.verify(purposeSession, c.Value)
 	if !ok {
 		return "", false
 	}
 	var s sessionData
-	if err := json.Unmarshal(payload, &s); err != nil || time.Now().Unix() > s.Exp {
+	if err := json.Unmarshal(payload, &s); err != nil || s.Login == "" || time.Now().Unix() > s.Exp {
 		return "", false
 	}
 	return s.Login, true
 }
 
-func (g *GitHub) sign(payload []byte) string {
+func (g *GitHub) mac(p purpose, payload []byte) []byte {
 	mac := hmac.New(sha256.New, g.key)
+	mac.Write([]byte(p))
+	mac.Write([]byte{0}) // unambiguous purpose/payload boundary
 	mac.Write(payload)
-	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return mac.Sum(nil)
 }
 
-func (g *GitHub) verify(token string) ([]byte, bool) {
+func (g *GitHub) sign(p purpose, payload []byte) string {
+	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(g.mac(p, payload))
+}
+
+func (g *GitHub) verify(p purpose, token string) ([]byte, bool) {
 	parts := strings.SplitN(token, ".", 2)
 	if len(parts) != 2 {
 		return nil, false
@@ -321,9 +338,7 @@ func (g *GitHub) verify(token string) ([]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
-	mac := hmac.New(sha256.New, g.key)
-	mac.Write(payload)
-	if !hmac.Equal(sig, mac.Sum(nil)) {
+	if !hmac.Equal(sig, g.mac(p, payload)) {
 		return nil, false
 	}
 	return payload, true
@@ -351,6 +366,33 @@ func (g *GitHub) renderForbidden(w http.ResponseWriter, login string) {
 <p style="color:#9aa0ad">Ask for repo access, then <a style="color:#7c93ff" href="%slogin">try again</a>.</p></div></body>`,
 		htmlEscape(login), htmlEscape(g.owner), htmlEscape(g.name), AuthPathPrefix)
 }
+
+// StripCookies removes suprcow's own cookies from a request's headers, leaving
+// the app's cookies byte-for-byte intact. Preview containers run PR-authored
+// code, which must not see a credential that opens other previews.
+func StripCookies(h http.Header) {
+	lines := h.Values("Cookie")
+	if len(lines) == 0 {
+		return
+	}
+	var kept []string
+	for _, line := range lines {
+		for _, part := range strings.Split(line, ";") {
+			part = strings.TrimSpace(part)
+			name, _, _ := strings.Cut(part, "=")
+			if part == "" || isGateCookie(strings.TrimSpace(name)) {
+				continue
+			}
+			kept = append(kept, part)
+		}
+	}
+	h.Del("Cookie")
+	if len(kept) > 0 {
+		h.Set("Cookie", strings.Join(kept, "; "))
+	}
+}
+
+func isGateCookie(name string) bool { return name == sessionCookie }
 
 // --- helpers ---
 

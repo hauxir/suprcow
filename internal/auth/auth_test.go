@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testGate(t *testing.T) *GitHub {
@@ -73,6 +74,59 @@ func TestSessionTamperRejected(t *testing.T) {
 	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: "forged.payload"})
 	if _, ok := g.readSession(req); ok {
 		t.Fatal("forged cookie accepted")
+	}
+}
+
+// The login endpoint is ungated and hands out a signed state, so a state must
+// never be usable as a session.
+func TestOAuthStateIsNotASession(t *testing.T) {
+	g := testGate(t)
+	rec := httptest.NewRecorder()
+	g.Handlers().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+		"https://suprcow.preview.example.com"+AuthPathPrefix+"login", nil))
+	loc, err := rec.Result().Location()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := loc.Query().Get("state")
+	if _, ok := g.verify(purposeState, state); !ok {
+		t.Fatal("login did not issue a valid state")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "https://pr-1.preview.example.com/", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: state})
+	if _, ok := g.readSession(req); ok {
+		t.Fatal("OAuth state accepted as a session")
+	}
+}
+
+func TestSessionWithoutLoginRejected(t *testing.T) {
+	g := testGate(t)
+	val := g.sign(purposeSession, mustJSON(sessionData{Exp: time.Now().Add(time.Hour).Unix()}))
+	req := httptest.NewRequest(http.MethodGet, "https://pr-1.preview.example.com/", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: val})
+	if _, ok := g.readSession(req); ok {
+		t.Fatal("session with an empty login accepted")
+	}
+}
+
+func TestStripCookies(t *testing.T) {
+	cases := []struct {
+		in   []string
+		want string
+	}{
+		{[]string{"a=1; suprcow_session=x.y; b=\"q r\""}, "a=1; b=\"q r\""},
+		{[]string{"suprcow_session=x.y"}, ""},
+		{[]string{"a=1", "suprcow_session=x; b=2"}, "a=1; b=2"},
+		{[]string{"not_suprcow_session=1"}, "not_suprcow_session=1"},
+		{nil, ""},
+	}
+	for _, c := range cases {
+		h := http.Header{"Cookie": c.in}
+		StripCookies(h)
+		if got := h.Get("Cookie"); got != c.want {
+			t.Errorf("StripCookies(%q) = %q, want %q", c.in, got, c.want)
+		}
 	}
 }
 
