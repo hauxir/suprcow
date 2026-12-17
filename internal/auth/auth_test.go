@@ -118,12 +118,9 @@ func TestCallbackBoundToBrowser(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})}
 	const base = "https://suprcow.preview.example.com" + AuthPathPrefix
-	login := func(cookies ...*http.Cookie) (string, *http.Cookie) {
+	login := func() (string, *http.Cookie) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, base+"login?return=https%3A%2F%2Fpr-1.preview.example.com%2F", nil)
-		for _, c := range cookies {
-			req.AddCookie(c)
-		}
 		rec := httptest.NewRecorder()
 		g.Handlers().ServeHTTP(rec, req)
 		loc, err := rec.Result().Location()
@@ -143,7 +140,7 @@ func TestCallbackBoundToBrowser(t *testing.T) {
 	}
 
 	state, cookie := login()
-	if cookie.Name != loginCookie || cookie.Domain != "" || cookie.Path != "/" || !cookie.Secure {
+	if !strings.HasPrefix(cookie.Name, loginCookiePrefix) || cookie.Domain != "" || cookie.Path != "/" || !cookie.Secure {
 		t.Fatalf("cookie breaks __Host- rules: %+v", cookie)
 	}
 	_, otherBrowser := login()
@@ -153,12 +150,18 @@ func TestCallbackBoundToBrowser(t *testing.T) {
 	if code := callback(state, otherBrowser); code != http.StatusBadRequest {
 		t.Errorf("another browser: status %d, want 400", code)
 	}
+	forged := *otherBrowser
+	forged.Name = cookie.Name
+	if code := callback(state, &forged); code != http.StatusBadRequest {
+		t.Errorf("right name, wrong nonce: status %d, want 400", code)
+	}
 	if exchanged != 0 {
 		t.Errorf("rejected callbacks reached GitHub %d times", exchanged)
 	}
-	secondTab, cookie := login(cookie)
+	// Two tabs that both started without a cookie must both finish.
+	secondTab, secondCookie := login()
 	for _, s := range []string{state, secondTab} {
-		if code := callback(s, cookie); code != http.StatusFound {
+		if code := callback(s, cookie, secondCookie); code != http.StatusFound {
 			t.Errorf("same browser: status %d, want 302", code)
 		}
 	}

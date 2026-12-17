@@ -30,10 +30,11 @@ const (
 	sessionTTL    = 8 * time.Hour
 	stateTTL      = 10 * time.Minute
 
-	// loginCookie ties an OAuth state to the browser that started the login. The
-	// __Host- prefix makes browsers reject copies set from sibling subdomains,
-	// where PR-authored code runs.
-	loginCookie = "__Host-suprcow_login"
+	// loginCookiePrefix names the cookie that ties an OAuth state to the browser
+	// that started the login. Each login gets its own (see loginCookieName), so
+	// several tabs can log in at once. The __Host- prefix makes browsers reject
+	// copies set from sibling subdomains, where PR-authored code runs.
+	loginCookiePrefix = "__Host-suprcow_login_"
 
 	// AuthPathPrefix is the (ungated) route prefix for the OAuth endpoints.
 	AuthPathPrefix = "/_suprcow/auth/"
@@ -144,14 +145,9 @@ func (g *GitHub) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !g.safeReturn(ret) {
 		ret = g.authBaseURL + "/"
 	}
-	// Reuse the browser's value if it has one, so logins in several tabs don't
-	// invalidate each other.
 	n := nonce()
-	if c, err := r.Cookie(loginCookie); err == nil && c.Value != "" {
-		n = c.Value
-	}
 	http.SetCookie(w, &http.Cookie{
-		Name: loginCookie, Value: n, Path: "/", MaxAge: int(stateTTL.Seconds()),
+		Name: loginCookieName(n), Value: n, Path: "/", MaxAge: int(stateTTL.Seconds()),
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
 	})
 	state := g.sign(purposeState, mustJSON(oauthState{Return: ret, Exp: time.Now().Add(stateTTL).Unix(), Nonce: n}))
@@ -176,7 +172,7 @@ func (g *GitHub) handleCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expired or invalid state", http.StatusBadRequest)
 		return
 	}
-	if c, err := r.Cookie(loginCookie); err != nil || st.Nonce == "" || !hmac.Equal([]byte(c.Value), []byte(st.Nonce)) {
+	if c, err := r.Cookie(loginCookieName(st.Nonce)); err != nil || st.Nonce == "" || !hmac.Equal([]byte(c.Value), []byte(st.Nonce)) {
 		http.Error(w, "this login was not started in this browser, or it expired; open the preview again", http.StatusBadRequest)
 		return
 	}
@@ -201,6 +197,10 @@ func (g *GitHub) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	http.SetCookie(w, &http.Cookie{
+		Name: loginCookieName(st.Nonce), Value: "", Path: "/",
+		MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+	})
 	g.setSession(w, login)
 	http.Redirect(w, r, st.Return, http.StatusFound)
 }
@@ -450,6 +450,11 @@ func splitRepo(s string) (owner, name string, err error) {
 		return "", "", fmt.Errorf("auth: cannot parse owner/name from repo %q", s)
 	}
 	return parts[len(parts)-2], parts[len(parts)-1], nil
+}
+
+// loginCookieName is the cookie for one login, told apart by part of its nonce.
+func loginCookieName(nonce string) string {
+	return loginCookiePrefix + nonce[:min(8, len(nonce))]
 }
 
 func nonce() string {
