@@ -160,7 +160,10 @@ func (m *Manager) upsertPending(pr int, branch, sha string) error {
 		e = &env.Environment{Project: m.project, PR: pr, CreatedAt: now}
 	}
 	e.Branch, e.SHA, e.Status, e.UpdatedAt = branch, sha, env.StatusPending, now
-	return m.store.Put(e)
+	if err := m.store.Put(e); err != nil {
+		return err
+	}
+	return m.clearShares(pr) // a failed teardown leaves the PR marked closed
 }
 
 func (m *Manager) onSynchronize(ctx context.Context, pr int, branch, sha string) error {
@@ -533,7 +536,7 @@ func (m *Manager) ReapIdle(ctx context.Context) error {
 func (m *Manager) Teardown(ctx context.Context, pr int) error {
 	// Cut guests off first: the lock below may wait minutes for a spawn, and
 	// compose down can fail.
-	if err := m.RevokeShares(pr); err != nil {
+	if err := m.closeShares(pr); err != nil {
 		return fmt.Errorf("revoke shares: %w", err)
 	}
 
@@ -546,7 +549,7 @@ func (m *Manager) Teardown(ctx context.Context, pr int) error {
 		return err
 	}
 	if !ok {
-		return nil
+		return m.clearShares(pr)
 	}
 	if err := m.backend.Down(ctx, e.ComposeProject()); err != nil {
 		return fmt.Errorf("compose down: %w", err)
@@ -557,9 +560,7 @@ func (m *Manager) Teardown(ctx context.Context, pr int) error {
 	if err := m.store.Delete(m.project, pr); err != nil {
 		return err
 	}
-	// Again, in case a link was created while we were tearing down; it must not
-	// come back to life if the PR is reopened.
-	return m.RevokeShares(pr)
+	return m.forgetShares(pr)
 }
 
 // Get returns a snapshot of an env's state for the router/UI.

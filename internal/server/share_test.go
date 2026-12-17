@@ -105,6 +105,13 @@ func memberCookie() *http.Cookie {
 		Value: signed("session", fmt.Sprintf(`{"l":"octocat","e":%d}`, time.Now().Add(time.Hour).Unix()))}
 }
 
+// controlCookie is the member's session on the control host.
+func controlCookie() *http.Cookie {
+	c := memberCookie()
+	c.Name = "__Host-suprcow_member"
+	return c
+}
+
 func (e *shareEnv) do(r *http.Request, cookies ...*http.Cookie) *httptest.ResponseRecorder {
 	for _, c := range cookies {
 		r.AddCookie(c)
@@ -131,7 +138,7 @@ var linkRE = regexp.MustCompile(`value="(https://[^"]+/open\?t=[^"]+)"`)
 
 func (e *shareEnv) createLink(pr int) string {
 	e.t.Helper()
-	rec := e.post(controlHost, "https://"+controlHost, fmt.Sprintf("pr=%d&days=7&action=create", pr), memberCookie())
+	rec := e.post(controlHost, "https://"+controlHost, fmt.Sprintf("pr=%d&days=7&action=create", pr), controlCookie())
 	m := linkRE.FindStringSubmatch(rec.Body.String())
 	if rec.Code != http.StatusOK || m == nil {
 		e.t.Fatalf("create link: status %d body %s", rec.Code, rec.Body)
@@ -193,7 +200,7 @@ func TestShareRevoke(t *testing.T) {
 	link, other := e.createLink(1), e.createLink(2)
 	c, otherC := e.open(link), e.open(other)
 
-	if rec := e.post(controlHost, "https://"+controlHost, "pr=1&action=revoke", memberCookie()); rec.Code != http.StatusOK {
+	if rec := e.post(controlHost, "https://"+controlHost, "pr=1&action=revoke", controlCookie()); rec.Code != http.StatusOK {
 		t.Fatalf("revoke: status %d", rec.Code)
 	}
 	if e.admitted("pr-1.preview.test", c) {
@@ -225,8 +232,26 @@ func TestShareExpires(t *testing.T) {
 	if !e.admitted("pr-1.preview.test", mk(time.Now().Add(time.Minute))) {
 		t.Fatal("unexpired token rejected")
 	}
-	if e.admitted("pr-1.preview.test", mk(time.Now().Add(-time.Minute))) {
+	expired := mk(time.Now().Add(-time.Minute))
+	if e.admitted("pr-1.preview.test", expired) {
 		t.Error("expired token accepted")
+	}
+
+	// The guest is told why, rather than sent to GitHub; strangers still are.
+	rec := e.get("https://pr-1.preview.test/", expired)
+	if body := rec.Body.String(); rec.Code != http.StatusForbidden ||
+		!strings.Contains(body, "expired or been revoked") || !strings.Contains(body, "/_suprcow/auth/login?return=") {
+		t.Errorf("expired guest: status %d body %s", rec.Code, body)
+	}
+	if !e.admitted("pr-1.preview.test", memberCookie()) {
+		t.Error("member rejected")
+	}
+	if rec := e.get("https://pr-2.preview.test/", expired); rec.Code != http.StatusFound {
+		t.Errorf("stranger to PR 2: status %d, want login redirect", rec.Code)
+	}
+	c := e.open(e.createLink(1))
+	if left := time.Until(c.Expires); left <= 7*24*time.Hour {
+		t.Errorf("guest cookie disappears after %s, before it can explain itself", left)
 	}
 }
 
@@ -239,8 +264,8 @@ func TestShareEndsWhenPRCloses(t *testing.T) {
 	if _, err := e.mgr.EnsureShareID(1); err == nil {
 		t.Error("link created for an unknown PR")
 	}
-	if rec := e.get("https://pr-1.preview.test/", c); rec.Code != http.StatusFound {
-		t.Errorf("guest on closed PR: status %d, want login redirect", rec.Code)
+	if rec := e.get("https://pr-1.preview.test/", c); rec.Code != http.StatusForbidden {
+		t.Errorf("guest on closed PR: status %d, want 403", rec.Code)
 	}
 }
 
@@ -252,6 +277,7 @@ func TestShareManagementIsProtected(t *testing.T) {
 		member                   bool
 		want                     int
 	}{
+		{"parent-domain session", controlHost, "https://" + controlHost, form, false, http.StatusUnauthorized},
 		{"no session", controlHost, "https://" + controlHost, form, false, http.StatusUnauthorized},
 		{"preview origin", controlHost, "https://pr-1.preview.test", form, true, http.StatusForbidden},
 		{"no origin", controlHost, "", form, true, http.StatusForbidden},
@@ -262,6 +288,9 @@ func TestShareManagementIsProtected(t *testing.T) {
 	for _, c := range cases {
 		var cookies []*http.Cookie
 		if c.member {
+			cookies = append(cookies, controlCookie())
+		}
+		if c.name == "parent-domain session" { // preview code can set this one
 			cookies = append(cookies, memberCookie())
 		}
 		rec := e.post(c.host, c.origin, c.form, cookies...)
@@ -279,7 +308,7 @@ func TestShareManagementIsProtected(t *testing.T) {
 
 func TestShareDisabledByDefault(t *testing.T) {
 	e := newShareEnv(t, false, env.StatusStarting)
-	if rec := e.post(controlHost, "https://"+controlHost, "pr=1&days=7&action=create", memberCookie()); rec.Code != http.StatusNotFound {
+	if rec := e.post(controlHost, "https://"+controlHost, "pr=1&days=7&action=create", memberCookie(), controlCookie()); rec.Code != http.StatusNotFound {
 		t.Errorf("share page while disabled: status %d, want 404", rec.Code)
 	}
 	id, err := e.mgr.EnsureShareID(1)
@@ -298,7 +327,7 @@ func TestShareDisabledByDefault(t *testing.T) {
 func TestEndingAccessCutsWebSocket(t *testing.T) {
 	t.Run("revoke", func(t *testing.T) {
 		testWebSocketCut(t, func(e *shareEnv) {
-			e.post(controlHost, "https://"+controlHost, "pr=1&action=revoke", memberCookie())
+			e.post(controlHost, "https://"+controlHost, "pr=1&action=revoke", controlCookie())
 		})
 	})
 	t.Run("close with failing teardown", func(t *testing.T) {

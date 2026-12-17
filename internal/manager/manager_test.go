@@ -536,3 +536,38 @@ func TestCloseEndsShares(t *testing.T) {
 		t.Fatalf("share ID %q survived close and reopen", got)
 	}
 }
+
+func TestFailedCloseRefusesNewLinks(t *testing.T) {
+	now := time.Now()
+	m, be, _ := newTestManager(t, 100, &now)
+	m.backend = failingDown{be}
+	ctx := context.Background()
+
+	_ = m.Notify(ctx, 5, "b", "s", "opened")
+	if err := m.Notify(ctx, 5, "b", "s", "closed"); err == nil {
+		t.Fatal("teardown should have failed")
+	}
+	if _, ok := m.Get(5); !ok {
+		t.Fatal("a failed teardown should keep the record")
+	}
+	if err := m.RevokeShares(5); err != nil { // must not lift the block
+		t.Fatal(err)
+	}
+	if _, err := m.EnsureShareID(5); err != ErrPRClosed {
+		t.Fatalf("EnsureShareID on a closed PR: %v, want ErrPRClosed", err)
+	}
+	if id, ok := m.ShareID(5); ok {
+		t.Fatalf("closed PR has a live share ID %q", id)
+	}
+
+	if err := m.Notify(ctx, 5, "b", "s", "reopened"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.EnsureShareID(5); err != nil {
+		t.Fatalf("EnsureShareID after reopening: %v", err)
+	}
+}
+
+type failingDown struct{ *fakeBackend }
+
+func (failingDown) Down(context.Context, string) error { return fmt.Errorf("down failed") }

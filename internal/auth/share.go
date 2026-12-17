@@ -25,6 +25,13 @@ const (
 
 	defaultShareDays = 7
 	maxShareDays     = 30
+
+	// guestCookieGrace keeps the cookie around after the link expires, so the
+	// guest is told so instead of being sent to a GitHub login. The signed expiry
+	// inside it is what ends access.
+	guestCookieGrace = 30 * 24 * time.Hour
+
+	linkEnded = "This link has expired or been revoked. Ask whoever sent it for a new one."
 )
 
 // ShareStore holds the per-PR ID that makes share links revocable: a link is
@@ -120,6 +127,20 @@ func (g *GitHub) guestContext(r *http.Request) (ctx context.Context, done func()
 	return ctx, func() { cancel(); untrack() }, true
 }
 
+// hasGuestCookie reports whether the browser holds a guest cookie for the PR it
+// is asking for, valid or not.
+func (g *GitHub) hasGuestCookie(r *http.Request) bool {
+	if g.shares == nil {
+		return false
+	}
+	pr, ok := g.shares.PRForHost(r.Host)
+	if !ok {
+		return false
+	}
+	_, err := r.Cookie(guestCookiePrefix + strconv.Itoa(pr))
+	return err == nil
+}
+
 func (s *shares) track(parent context.Context, pr int) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(parent)
 	s.mu.Lock()
@@ -174,19 +195,19 @@ func (g *GitHub) handleShareOpen(w http.ResponseWriter, r *http.Request) {
 	token := r.URL.Query().Get("t")
 	s, ok := g.readShare(token)
 	if !ok {
-		renderShare(w, http.StatusForbidden, sharePage{Error: "This link has expired or been revoked. Ask whoever sent it for a new one."})
+		renderShare(w, http.StatusForbidden, sharePage{Error: linkEnded})
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: guestCookiePrefix + strconv.Itoa(s.PR), Value: token, Path: "/", Domain: g.cookieDomain,
-		Expires: time.Unix(s.Exp, 0), HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+		Expires: time.Unix(s.Exp, 0).Add(guestCookieGrace), HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
 	})
 	http.Redirect(w, r, g.shares.PreviewURL(s.PR), http.StatusFound)
 }
 
 // handleShare is the members' page: GET shows the form, POST creates or revokes.
 func (g *GitHub) handleShare(w http.ResponseWriter, r *http.Request) {
-	login, ok := g.readSession(r)
+	login, ok := g.readSessionFrom(r, memberCookie)
 	if !ok {
 		if r.Method != http.MethodGet {
 			http.Error(w, "login required", http.StatusUnauthorized)
@@ -271,6 +292,7 @@ type sharePage struct {
 	Days, MaxDays int
 	Link          string
 	Notice, Error string
+	Login         string // member login URL, if worth offering
 }
 
 func renderShare(w http.ResponseWriter, status int, p sharePage) {
@@ -297,6 +319,7 @@ var shareTmpl = template.Must(template.New("share").Parse(`<!doctype html>
     .card { max-width:28rem; width:100%; padding:2rem; box-sizing:border-box; }
     h1 { font-size:1.25rem; }
     p { color:#9aa0ad; }
+    a { color:#7c93ff; }
     .error { color:#ff8a8a; }
     label { display:block; margin:1rem 0 .25rem; }
     input { width:100%; box-sizing:border-box; padding:.5rem; font:inherit; color:inherit;
@@ -310,6 +333,7 @@ var shareTmpl = template.Must(template.New("share").Parse(`<!doctype html>
   <main class="card">
     <h1>🐮 Share a preview</h1>
     {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+    {{if .Login}}<p>Have access to the repo? <a href="{{.Login}}">Log in with GitHub</a>.</p>{{end}}
     {{if .Notice}}<p role="status">{{.Notice}}</p>{{end}}
     {{if .Link}}<input aria-label="Share link" readonly value="{{.Link}}">{{end}}
     {{if .Form}}
