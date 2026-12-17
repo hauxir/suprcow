@@ -348,6 +348,15 @@ Access ends when the link expires, the PR closes, or a member clicks **Revoke al
 links** on the same page. Revoking also cuts open connections, and applies to
 every link for that PR. suprcow logs who created and revoked links.
 
+Two things to know before turning this on:
+
+- **Links outlive their creator's access.** Someone removed from the repo can
+  keep creating links until their session expires (up to 8 hours), and links they
+  made keep working until they expire, are revoked, or the PR closes.
+- **On a public repo, any GitHub user can create and revoke links**, because the
+  default `allow: collaborators` only checks that the user can see the repo. Use
+  `allow: org-members` to restrict it.
+
 Anyone holding the link can use it, and guests can use everything the preview
 exposes, including the shared backend in [lite mode](#lite-variant-frontend-only-prs).
 

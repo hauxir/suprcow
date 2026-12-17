@@ -81,7 +81,8 @@ type Manager struct {
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
 
-	shareMu sync.Mutex // serializes share ID changes; never held during a spawn
+	shareMu         sync.Mutex // serializes share ID changes; never held during a spawn
+	onSharesRevoked func(pr int)
 }
 
 // New constructs a Manager.

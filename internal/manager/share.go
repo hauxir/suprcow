@@ -43,9 +43,26 @@ func (m *Manager) EnsureShareID(pr int) (string, error) {
 	return id, m.store.PutShareID(m.project, pr, id)
 }
 
-// RevokeShares invalidates every share link issued for a PR.
+// RevokeShares invalidates every share link issued for a PR and disconnects
+// guests who are already connected.
 func (m *Manager) RevokeShares(pr int) error {
 	m.shareMu.Lock()
+	err := m.store.DeleteShareID(m.project, pr)
+	revoked := m.onSharesRevoked
+	m.shareMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if revoked != nil {
+		revoked(pr)
+	}
+	return nil
+}
+
+// OnSharesRevoked registers fn to run after every successful RevokeShares,
+// whether a member revoked the links or the PR closed.
+func (m *Manager) OnSharesRevoked(fn func(pr int)) {
+	m.shareMu.Lock()
 	defer m.shareMu.Unlock()
-	return m.store.DeleteShareID(m.project, pr)
+	m.onSharesRevoked = fn
 }

@@ -20,6 +20,7 @@ import (
 
 	"github.com/hauxir/suprcow/internal/auth"
 	"github.com/hauxir/suprcow/internal/config"
+	"github.com/hauxir/suprcow/internal/engine"
 	"github.com/hauxir/suprcow/internal/env"
 	"github.com/hauxir/suprcow/internal/manager"
 	"github.com/hauxir/suprcow/internal/store"
@@ -45,6 +46,11 @@ func (brokenRepo) ChangedAgainst(context.Context, int, string, string) ([]string
 }
 func (brokenRepo) Remove(context.Context, int) error { return errors.New(buildOutput) }
 
+// brokenBackend can't tear a stack down, so its containers keep running.
+type brokenBackend struct{ engine.Backend }
+
+func (brokenBackend) Down(context.Context, string) error { return errors.New("down failed") }
+
 type shareEnv struct {
 	t   *testing.T
 	h   http.Handler
@@ -67,7 +73,7 @@ auth:
 		t.Fatal(err)
 	}
 	st := store.NewMemory()
-	mgr := manager.New(manager.Options{Project: "app", Config: cfg, BaseDomain: "preview.test", Store: st, Repo: brokenRepo{}})
+	mgr := manager.New(manager.Options{Project: "app", Config: cfg, BaseDomain: "preview.test", Store: st, Repo: brokenRepo{}, Backend: brokenBackend{}})
 	for pr := 1; pr <= 2; pr++ {
 		if err := st.Put(&env.Environment{Project: "app", PR: pr, Status: status, Message: buildOutput}); err != nil {
 			t.Fatal(err)
@@ -287,9 +293,25 @@ func TestShareDisabledByDefault(t *testing.T) {
 	}
 }
 
-// Revoking must also drop an open WebSocket, and the guest cookie must not
-// reach the preview container.
-func TestShareRevokeCutsWebSocket(t *testing.T) {
+// An open WebSocket must drop as soon as access ends, and the guest cookie must
+// not reach the preview container.
+func TestEndingAccessCutsWebSocket(t *testing.T) {
+	t.Run("revoke", func(t *testing.T) {
+		testWebSocketCut(t, func(e *shareEnv) {
+			e.post(controlHost, "https://"+controlHost, "pr=1&action=revoke", memberCookie())
+		})
+	})
+	t.Run("close with failing teardown", func(t *testing.T) {
+		testWebSocketCut(t, func(e *shareEnv) {
+			if err := e.mgr.Notify(context.Background(), 1, "b", "s", "closed"); err == nil {
+				t.Error("teardown should have failed")
+			}
+		})
+	})
+}
+
+func testWebSocketCut(t *testing.T, endAccess func(*shareEnv)) {
+	t.Helper()
 	e := newShareEnv(t, true, env.StatusRunning)
 	gotCookie := make(chan string, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -335,11 +357,11 @@ func TestShareRevokeCutsWebSocket(t *testing.T) {
 		t.Fatalf("echo = %q, %v", b, err)
 	}
 
-	e.post(controlHost, "https://"+controlHost, "pr=1&action=revoke", memberCookie())
+	endAccess(e)
 	if _, err := br.ReadByte(); err == nil {
-		t.Fatal("connection still delivering data after revoke")
+		t.Fatal("connection still delivering data after access ended")
 	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
-		t.Fatal("connection stayed open after revoke")
+		t.Fatal("connection stayed open after access ended")
 	}
 }
 

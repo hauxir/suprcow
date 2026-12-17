@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"html/template"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -34,6 +33,9 @@ type ShareStore interface {
 	ShareID(pr int) (string, bool)
 	EnsureShareID(pr int) (string, error)
 	RevokeShares(pr int) error
+	// OnSharesRevoked registers fn to run after a PR's shares are revoked for
+	// any reason, including the PR closing.
+	OnSharesRevoked(fn func(pr int))
 }
 
 // ShareOptions wires share links to the rest of the daemon.
@@ -65,6 +67,7 @@ type shares struct {
 // EnableShares turns on share links. Call it before serving.
 func (g *GitHub) EnableShares(o ShareOptions) {
 	g.shares = &shares{ShareOptions: o, active: map[int]map[int]context.CancelFunc{}}
+	o.Store.OnSharesRevoked(g.shares.disconnect)
 }
 
 // SharesEnabled reports whether share links are on.
@@ -77,8 +80,7 @@ func (g *GitHub) ShareHandlers() http.Handler {
 	mux.HandleFunc(SharePath, g.handleShare)
 	mux.HandleFunc(shareOpenPath, g.handleShareOpen)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u, err := url.Parse(g.authBaseURL)
-		if err != nil || hostOnly(r.Host) != u.Hostname() {
+		if !g.onControlHost(r) {
 			http.NotFound(w, r)
 			return
 		}
@@ -253,7 +255,6 @@ func (g *GitHub) handleShare(w http.ResponseWriter, r *http.Request) {
 			renderShare(w, http.StatusInternalServerError, page)
 			return
 		}
-		g.shares.disconnect(pr)
 		page.Notice = "All share links for PR #" + strconv.Itoa(pr) + " are revoked."
 		log.Printf("share: links revoked pr=%d by=%s", pr, login)
 	default:
@@ -262,13 +263,6 @@ func (g *GitHub) handleShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	renderShare(w, http.StatusOK, page)
-}
-
-func hostOnly(hostport string) string {
-	if h, _, err := net.SplitHostPort(hostport); err == nil {
-		return h
-	}
-	return hostport
 }
 
 type sharePage struct {
