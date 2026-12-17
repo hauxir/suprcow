@@ -30,6 +30,12 @@ const (
 	sessionTTL    = 8 * time.Hour
 	stateTTL      = 10 * time.Minute
 
+	// memberCookie holds the same session as sessionCookie, but only for the
+	// control host. Preview code can replace the parent-domain cookie with its
+	// author's own session; the __Host- prefix rules that out here, so share
+	// actions are attributed to the right person.
+	memberCookie = "__Host-suprcow_member"
+
 	// loginCookiePrefix names the cookie that ties an OAuth state to the browser
 	// that started the login. Each login gets its own (see loginCookieName), so
 	// several tabs can log in at once. The __Host- prefix makes browsers reject
@@ -49,6 +55,7 @@ type purpose string
 const (
 	purposeSession purpose = "session"
 	purposeState   purpose = "state"
+	purposeShare   purpose = "share"
 )
 
 // Options configures the GitHub gate.
@@ -76,6 +83,7 @@ type GitHub struct {
 	clientSecret string
 	key          []byte
 	http         *http.Client
+	shares       *shares // nil unless share links are enabled
 }
 
 // NewGitHub builds a gate. It returns (nil, nil) when ClientID is empty, so
@@ -121,9 +129,28 @@ func (g *GitHub) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		login := g.authBaseURL + AuthPathPrefix + "login?return=" + url.QueryEscape(currentURL(r))
-		http.Redirect(w, r, login, http.StatusFound)
+		if ctx, done, ok := g.guestContext(r); ok {
+			defer done()
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+		if g.hasGuestCookie(r) {
+			// Let in before, but not any more. A bare GitHub login would baffle
+			// someone who has no account there.
+			renderShare(w, http.StatusForbidden, sharePage{Error: linkEnded, Login: g.loginURL(r)})
+			return
+		}
+		g.redirectToLogin(w, r)
 	})
+}
+
+func (g *GitHub) redirectToLogin(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, g.loginURL(r), http.StatusFound)
+}
+
+// loginURL starts a login that comes back to the current page.
+func (g *GitHub) loginURL(r *http.Request) string {
+	return g.authBaseURL + AuthPathPrefix + "login?return=" + url.QueryEscape(currentURL(r))
 }
 
 // Handlers serves the OAuth endpoints under AuthPathPrefix.
@@ -206,6 +233,14 @@ func (g *GitHub) handleCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *GitHub) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if !g.onControlHost(r) { // the only host that can clear memberCookie
+		http.Redirect(w, r, g.authBaseURL+AuthPathPrefix+"logout", http.StatusFound)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: memberCookie, Value: "", Path: "/",
+		MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+	})
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: "", Path: "/", Domain: g.cookieDomain,
 		MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
@@ -320,10 +355,18 @@ func (g *GitHub) setSession(w http.ResponseWriter, login string) {
 		Name: sessionCookie, Value: val, Path: "/", Domain: g.cookieDomain,
 		Expires: time.Now().Add(sessionTTL), HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
 	})
+	http.SetCookie(w, &http.Cookie{
+		Name: memberCookie, Value: val, Path: "/",
+		Expires: time.Now().Add(sessionTTL), HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+	})
 }
 
 func (g *GitHub) readSession(r *http.Request) (string, bool) {
-	c, err := r.Cookie(sessionCookie)
+	return g.readSessionFrom(r, sessionCookie)
+}
+
+func (g *GitHub) readSessionFrom(r *http.Request, cookie string) (string, bool) {
+	c, err := r.Cookie(cookie)
 	if err != nil {
 		return "", false
 	}
@@ -417,7 +460,9 @@ func StripCookies(h http.Header) {
 	}
 }
 
-func isGateCookie(name string) bool { return name == sessionCookie }
+func isGateCookie(name string) bool {
+	return name == sessionCookie || strings.HasPrefix(name, guestCookiePrefix)
+}
 
 // --- helpers ---
 

@@ -188,6 +188,9 @@ type Auth struct {
 	// CookieDomain scopes the session cookie so one login covers every PR
 	// subdomain, e.g. ".preview.example.com"; defaults to "."+base domain.
 	CookieDomain string `yaml:"cookie_domain"`
+	// ShareLinks lets members create expiring links that open a single PR's
+	// preview to people without GitHub access. Off by default.
+	ShareLinks bool `yaml:"share_links"`
 }
 
 // ExposeRule maps one compose service to an externally reachable subdomain.

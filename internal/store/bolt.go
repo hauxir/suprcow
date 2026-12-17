@@ -9,10 +9,13 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-var bucketName = []byte("environments")
+var (
+	bucketName  = []byte("environments")
+	shareBucket = []byte("share_ids")
+)
 
 // Bolt is a durable Store backed by a bbolt (pure-Go) file. One bucket holds
-// JSON-encoded environments keyed by env.Key.
+// JSON-encoded environments and another holds share IDs, both keyed by env.Key.
 type Bolt struct {
 	db *bolt.DB
 }
@@ -24,7 +27,10 @@ func OpenBolt(path string) (*Bolt, error) {
 		return nil, fmt.Errorf("open bolt %s: %w", path, err)
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		_, e := tx.CreateBucketIfNotExists(bucketName)
+		if _, e := tx.CreateBucketIfNotExists(bucketName); e != nil {
+			return e
+		}
+		_, e := tx.CreateBucketIfNotExists(shareBucket)
 		return e
 	})
 	if err != nil {
@@ -83,6 +89,27 @@ func (s *Bolt) List() ([]*env.Environment, error) {
 		})
 	})
 	return out, err
+}
+
+func (s *Bolt) GetShareID(project string, pr int) (string, error) {
+	var id string
+	err := s.db.View(func(tx *bolt.Tx) error {
+		id = string(tx.Bucket(shareBucket).Get([]byte(env.Key(project, pr))))
+		return nil
+	})
+	return id, err
+}
+
+func (s *Bolt) PutShareID(project string, pr int, id string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(shareBucket).Put([]byte(env.Key(project, pr)), []byte(id))
+	})
+}
+
+func (s *Bolt) DeleteShareID(project string, pr int) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(shareBucket).Delete([]byte(env.Key(project, pr)))
+	})
 }
 
 func (s *Bolt) Close() error { return s.db.Close() }

@@ -80,6 +80,9 @@ type Manager struct {
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+
+	shareMu         sync.Mutex // serializes share ID changes; never held during a spawn
+	onSharesRevoked func(pr int)
 }
 
 // New constructs a Manager.
@@ -157,7 +160,10 @@ func (m *Manager) upsertPending(pr int, branch, sha string) error {
 		e = &env.Environment{Project: m.project, PR: pr, CreatedAt: now}
 	}
 	e.Branch, e.SHA, e.Status, e.UpdatedAt = branch, sha, env.StatusPending, now
-	return m.store.Put(e)
+	if err := m.store.Put(e); err != nil {
+		return err
+	}
+	return m.clearShares(pr) // a failed teardown leaves the PR marked closed
 }
 
 func (m *Manager) onSynchronize(ctx context.Context, pr int, branch, sha string) error {
@@ -528,6 +534,12 @@ func (m *Manager) ReapIdle(ctx context.Context) error {
 
 // Teardown removes a PR's containers, volumes, worktree, and state record.
 func (m *Manager) Teardown(ctx context.Context, pr int) error {
+	// Cut guests off first: the lock below may wait minutes for a spawn, and
+	// compose down can fail.
+	if err := m.closeShares(pr); err != nil {
+		return fmt.Errorf("revoke shares: %w", err)
+	}
+
 	l := m.lockFor(pr)
 	l.Lock()
 	defer l.Unlock()
@@ -537,7 +549,7 @@ func (m *Manager) Teardown(ctx context.Context, pr int) error {
 		return err
 	}
 	if !ok {
-		return nil
+		return m.clearShares(pr)
 	}
 	if err := m.backend.Down(ctx, e.ComposeProject()); err != nil {
 		return fmt.Errorf("compose down: %w", err)
@@ -545,7 +557,10 @@ func (m *Manager) Teardown(ctx context.Context, pr int) error {
 	if err := m.repo.Remove(ctx, pr); err != nil {
 		return fmt.Errorf("remove worktree: %w", err)
 	}
-	return m.store.Delete(m.project, pr)
+	if err := m.store.Delete(m.project, pr); err != nil {
+		return err
+	}
+	return m.forgetShares(pr)
 }
 
 // Get returns a snapshot of an env's state for the router/UI.
