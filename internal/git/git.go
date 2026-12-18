@@ -6,9 +6,11 @@ package git
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/hauxir/suprcow/internal/shell"
 )
@@ -83,11 +85,20 @@ func (r *Repo) EnsureMirror(ctx context.Context) error {
 // mirror first, so calling Checkout on a push event performs the auto-pull.
 // It returns the worktree path.
 func (r *Repo) Checkout(ctx context.Context, pr int, sha string) (string, error) {
+	start := time.Now()
 	if err := r.EnsureMirror(ctx); err != nil {
 		return "", fmt.Errorf("ensure mirror: %w", err)
 	}
+	fetched := time.Now()
 	wt := r.worktreePath(pr)
+	// Split the checkout's time into its network part and its local part.
+	op := "reset"
+	defer func() {
+		log.Printf("git pr=%d sha=%.7s: fetch=%s %s=%s", pr, sha,
+			fetched.Sub(start).Round(time.Millisecond), op, time.Since(fetched).Round(time.Millisecond))
+	}()
 	if _, err := os.Stat(wt); os.IsNotExist(err) {
+		op = "worktree-add"
 		if err := os.MkdirAll(filepath.Dir(wt), 0o755); err != nil {
 			return "", err
 		}

@@ -400,10 +400,22 @@ func (m *Manager) EnsureUp(ctx context.Context, pr int) (*env.Environment, error
 
 // spawn checks out the SHA, renders inject config, brings the stack up, and
 // waits for health gates. Caller holds the per-PR lock and persists e.
-func (m *Manager) spawn(ctx context.Context, e *env.Environment) error {
+func (m *Manager) spawn(ctx context.Context, e *env.Environment) (err error) {
 	e.Status, e.Message = env.StatusStarting, ""
 	_ = m.store.Put(e)
 
+	// One log line per spawn with the time each phase took.
+	ph := startPhases()
+	defer func() {
+		last, summary := ph.finish()
+		if err != nil {
+			log.Printf("spawn pr=%d sha=%.7s lite=%t failed in %s: %s", e.PR, e.SHA, e.Lite, last, summary)
+			return
+		}
+		log.Printf("spawn pr=%d sha=%.7s lite=%t ok: %s", e.PR, e.SHA, e.Lite, summary)
+	}()
+
+	ph.begin("checkout")
 	worktree, err := m.repo.Checkout(ctx, e.PR, e.SHA)
 	if err != nil {
 		return fmt.Errorf("checkout: %w", err)
@@ -412,6 +424,7 @@ func (m *Manager) spawn(ctx context.Context, e *env.Environment) error {
 
 	// The compose file comes from the PR's checkout and the daemon runs it with
 	// the host Docker socket, so reject any host-escape config before running it.
+	ph.begin("sanitize")
 	composeData, err := os.ReadFile(filepath.Join(worktree, m.cfg.Compose))
 	if err != nil {
 		return fmt.Errorf("read compose %q: %w", m.cfg.Compose, err)
@@ -425,8 +438,10 @@ func (m *Manager) spawn(ctx context.Context, e *env.Environment) error {
 	// (re)spawn from the freshly checked-out worktree. On any diff error we fall
 	// back to the full stack — the safe default; a missing base ref must never
 	// silently drop services.
+	ph.begin("variant")
 	e.Lite = m.decideLite(ctx, e)
 
+	ph.begin("render")
 	rc := m.cfg.RenderContext(e.PR, e.Branch, e.SHA, m.baseDomain)
 	overridePath, err := m.writeOverride(rc, e, worktree)
 	if err != nil {
@@ -443,10 +458,12 @@ func (m *Manager) spawn(ctx context.Context, e *env.Environment) error {
 		EnvFiles:     m.envFiles,
 		Env:          m.composeEnv(e),
 	}
+	ph.begin("up")
 	if err := m.backend.Up(ctx, spec); err != nil {
 		return fmt.Errorf("compose up: %w", err)
 	}
 
+	ph.begin("health")
 	if err := m.waitHealthy(ctx, e); err != nil {
 		return fmt.Errorf("health: %w", err)
 	}
@@ -489,7 +506,11 @@ func (m *Manager) enforceCapacity(ctx context.Context, excludePR int) error {
 	})
 	toStop := len(running) - m.cfg.MaxRunning + 1
 	for i := 0; i < toStop; i++ {
-		if err := m.stopEnv(ctx, running[i]); err != nil {
+		// The stop runs before the new spawn starts, so it is part of the wait.
+		start := time.Now()
+		err := m.stopEnv(ctx, running[i])
+		log.Printf("evict pr=%d for pr=%d: stop=%s", running[i].PR, excludePR, roundDur(time.Since(start)))
+		if err != nil {
 			return err
 		}
 	}
