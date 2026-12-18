@@ -81,6 +81,12 @@ type Manager struct {
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
 
+	// Builds started by a webhook (see prebuild.go). prebuildSem lets one run at
+	// a time; prebuilds holds the running or queued one per PR, guarded by mu.
+	prebuildSem chan struct{}
+	prebuilds   map[int]*prebuildJob
+	prebuildWG  sync.WaitGroup
+
 	shareMu         sync.Mutex // serializes share ID changes; never held during a spawn
 	onSharesRevoked func(pr int)
 }
@@ -107,6 +113,8 @@ func New(o Options) *Manager {
 		backend:       o.Backend,
 		now:           now,
 		locks:         map[string]*sync.Mutex{},
+		prebuildSem:   make(chan struct{}, 1),
+		prebuilds:     map[int]*prebuildJob{},
 	}
 	m.ready = m.defaultReady
 	m.reload = defaultReload
@@ -129,16 +137,28 @@ func (m *Manager) lockFor(pr int) *sync.Mutex {
 
 // Notify records a PR lifecycle event from a webhook.
 //
-//   - opened/reopened: upsert a pending env (no build — lazy).
+//   - opened/reopened: upsert a pending env. Nothing starts (lazy); with
+//     `prebuild` on, the images are built in the background.
 //   - synchronize: update the SHA; if the stack is live, re-checkout + restart
-//     so the env reflects the new push (auto-pull).
+//     so the env reflects the new push (auto-pull). Otherwise, with `prebuild`
+//     on, build the new SHA's images in the background.
 //   - closed/merged: tear the env down (containers + volumes + worktree).
 func (m *Manager) Notify(ctx context.Context, pr int, branch, sha, action string) error {
 	switch action {
 	case "opened", "reopened":
-		return m.upsertPending(pr, branch, sha)
+		if err := m.upsertPending(pr, branch, sha); err != nil {
+			return err
+		}
+		m.startPrebuild(pr, sha)
+		return nil
 	case "synchronize":
-		return m.onSynchronize(ctx, pr, branch, sha)
+		// A build of the SHA this push replaces holds the PR's lock: stop it.
+		m.cancelPrebuild(pr)
+		if err := m.onSynchronize(ctx, pr, branch, sha); err != nil {
+			return err
+		}
+		m.startPrebuild(pr, sha)
+		return nil
 	case "closed", "merged":
 		return m.Teardown(ctx, pr)
 	default:
@@ -415,10 +435,35 @@ func (m *Manager) spawn(ctx context.Context, e *env.Environment) (err error) {
 		log.Printf("spawn pr=%d sha=%.7s lite=%t ok: %s", e.PR, e.SHA, e.Lite, summary)
 	}()
 
+	spec, err := m.prepare(ctx, e, ph)
+	if err != nil {
+		return err
+	}
+
+	ph.begin("up")
+	if err := m.backend.Up(ctx, spec); err != nil {
+		return fmt.Errorf("compose up: %w", err)
+	}
+
+	ph.begin("health")
+	if err := m.waitHealthy(ctx, e); err != nil {
+		return fmt.Errorf("health: %w", err)
+	}
+
+	now := m.now()
+	e.Status, e.Message, e.LastAccess, e.UpdatedAt = env.StatusRunning, "", now, now
+	return nil
+}
+
+// prepare gets e's worktree ready to build or run: it checks out the SHA,
+// rejects an unsafe compose file, decides the variant (setting e.Worktree and
+// e.Lite) and renders the override and inject files. It returns the compose
+// spec for the stack. Caller holds the per-PR lock.
+func (m *Manager) prepare(ctx context.Context, e *env.Environment, ph *phases) (engine.Spec, error) {
 	ph.begin("checkout")
 	worktree, err := m.repo.Checkout(ctx, e.PR, e.SHA)
 	if err != nil {
-		return fmt.Errorf("checkout: %w", err)
+		return engine.Spec{}, fmt.Errorf("checkout: %w", err)
 	}
 	e.Worktree = worktree
 
@@ -427,10 +472,10 @@ func (m *Manager) spawn(ctx context.Context, e *env.Environment) (err error) {
 	ph.begin("sanitize")
 	composeData, err := os.ReadFile(filepath.Join(worktree, m.cfg.Compose))
 	if err != nil {
-		return fmt.Errorf("read compose %q: %w", m.cfg.Compose, err)
+		return engine.Spec{}, fmt.Errorf("read compose %q: %w", m.cfg.Compose, err)
 	}
 	if err := compose.Sanitize(composeData); err != nil {
-		return fmt.Errorf("preview compose rejected: %w", err)
+		return engine.Spec{}, fmt.Errorf("preview compose rejected: %w", err)
 	}
 
 	// Decide the variant: a PR whose diff (vs lite.base_branch) stays within
@@ -445,32 +490,19 @@ func (m *Manager) spawn(ctx context.Context, e *env.Environment) (err error) {
 	rc := m.cfg.RenderContext(e.PR, e.Branch, e.SHA, m.baseDomain)
 	overridePath, err := m.writeOverride(rc, e, worktree)
 	if err != nil {
-		return err
+		return engine.Spec{}, err
 	}
 	if err := m.writeInjectFiles(rc, worktree, m.effInject(e)); err != nil {
-		return err
+		return engine.Spec{}, err
 	}
 
-	spec := engine.Spec{
+	return engine.Spec{
 		Project:      e.ComposeProject(),
 		WorkingDir:   worktree,
 		ComposeFiles: []string{m.cfg.Compose, filepath.Base(overridePath)},
 		EnvFiles:     m.envFiles,
 		Env:          m.composeEnv(e),
-	}
-	ph.begin("up")
-	if err := m.backend.Up(ctx, spec); err != nil {
-		return fmt.Errorf("compose up: %w", err)
-	}
-
-	ph.begin("health")
-	if err := m.waitHealthy(ctx, e); err != nil {
-		return fmt.Errorf("health: %w", err)
-	}
-
-	now := m.now()
-	e.Status, e.Message, e.LastAccess, e.UpdatedAt = env.StatusRunning, "", now, now
-	return nil
+	}, nil
 }
 
 // Touch records that traffic hit an environment (drives idle reaping + LRU).
@@ -560,6 +592,7 @@ func (m *Manager) Teardown(ctx context.Context, pr int) error {
 	if err := m.closeShares(pr); err != nil {
 		return fmt.Errorf("revoke shares: %w", err)
 	}
+	m.cancelPrebuild(pr) // it holds the lock below, and its images are no use now
 
 	l := m.lockFor(pr)
 	l.Lock()

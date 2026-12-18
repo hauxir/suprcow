@@ -34,6 +34,9 @@ type Spec struct {
 
 // Backend runs and tears down stacks.
 type Backend interface {
+	// Build builds the stack's images without creating or starting anything, so
+	// a later Up finds them in the build cache.
+	Build(ctx context.Context, spec Spec) error
 	// Up builds and starts the stack (idempotent; safe to re-run for restarts).
 	Up(ctx context.Context, spec Spec) error
 	// Stop stops the stack's containers but keeps volumes (idle/LRU eviction).

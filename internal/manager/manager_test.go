@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,6 +53,7 @@ func (f *fakeRepo) Remove(_ context.Context, pr int) error {
 
 type fakeBackend struct {
 	up, stop, down []string
+	builds         []engine.Spec // specs from each Build
 	upSpecs        []engine.Spec // full specs from each Up (to assert env/profiles)
 	exec           []string
 	rmVolumes      []string
@@ -62,6 +65,10 @@ func newFakeBackend() *fakeBackend {
 }
 func (b *fakeBackend) Exec(_ context.Context, project, service string, _ []string) error {
 	b.exec = append(b.exec, project+"/"+service)
+	return nil
+}
+func (b *fakeBackend) Build(_ context.Context, spec engine.Spec) error {
+	b.builds = append(b.builds, spec)
 	return nil
 }
 func (b *fakeBackend) Up(_ context.Context, spec engine.Spec) error {
@@ -571,3 +578,133 @@ func TestFailedCloseRefusesNewLinks(t *testing.T) {
 type failingDown struct{ *fakeBackend }
 
 func (failingDown) Down(context.Context, string) error { return fmt.Errorf("down failed") }
+
+// A webhook builds the PR's images without starting anything, and the visit
+// that follows brings the stack up as usual.
+func TestPrebuildOnWebhook(t *testing.T) {
+	now := time.Now()
+	m, be, _ := newTestManager(t, 100, &now)
+	m.cfg.Prebuild = true
+	ctx := context.Background()
+
+	if err := m.Notify(ctx, 5, "feat/x", "sha1", "opened"); err != nil {
+		t.Fatal(err)
+	}
+	m.prebuildWG.Wait()
+
+	if len(be.builds) != 1 || be.builds[0].Project != "demo-pr-5" {
+		t.Fatalf("builds = %+v, want one for demo-pr-5", be.builds)
+	}
+	if len(be.up) != 0 {
+		t.Fatalf("a prebuild must not start the stack, up = %v", be.up)
+	}
+	if e, _ := m.Get(5); e.Status != env.StatusPending {
+		t.Fatalf("want pending after a prebuild, got %s", e.Status)
+	}
+
+	if _, err := m.EnsureUp(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if len(be.up) != 1 {
+		t.Fatalf("up calls = %v", be.up)
+	}
+}
+
+func TestPrebuildOffByDefault(t *testing.T) {
+	now := time.Now()
+	m, be, _ := newTestManager(t, 100, &now)
+
+	_ = m.Notify(context.Background(), 5, "feat/x", "sha1", "opened")
+	m.prebuildWG.Wait()
+
+	if len(be.builds) != 0 {
+		t.Fatalf("builds = %+v, want none", be.builds)
+	}
+}
+
+// A push to a running stack is handled by auto-pull, which rebuilds when it
+// has to: no separate build.
+func TestPrebuildSkipsRunningStack(t *testing.T) {
+	now := time.Now()
+	m, be, _ := newTestManager(t, 100, &now)
+	ctx := context.Background()
+
+	_ = m.Notify(ctx, 5, "feat/x", "sha1", "opened")
+	if _, err := m.EnsureUp(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	m.cfg.Prebuild = true
+	if err := m.Notify(ctx, 5, "feat/x", "sha2", "synchronize"); err != nil {
+		t.Fatal(err)
+	}
+	m.prebuildWG.Wait()
+
+	if len(be.builds) != 0 {
+		t.Fatalf("builds = %+v, want none for a running stack", be.builds)
+	}
+}
+
+// A build queued for a SHA that a later push replaced must not run.
+func TestPrebuildSkipsReplacedSHA(t *testing.T) {
+	now := time.Now()
+	m, be, _ := newTestManager(t, 100, &now)
+	ctx := context.Background()
+
+	_ = m.Notify(ctx, 5, "feat/x", "sha2", "opened")
+	if err := m.prebuild(ctx, 5, "sha1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(be.builds) != 0 {
+		t.Fatalf("builds = %+v, want none for a replaced SHA", be.builds)
+	}
+}
+
+// A push replaces the build of the SHA before it: that build is cancelled and
+// only the new SHA's finishes.
+func TestPushCancelsRunningPrebuild(t *testing.T) {
+	now := time.Now()
+	m, be, _ := newTestManager(t, 100, &now)
+	m.cfg.Prebuild = true
+	ctx := context.Background()
+
+	started := make(chan struct{})
+	blocking := &blockingBuild{fakeBackend: be, started: started}
+	m.backend = blocking
+
+	_ = m.Notify(ctx, 5, "feat/x", "sha1", "opened")
+	<-started // the first build is running and holds the PR's lock
+	if err := m.Notify(ctx, 5, "feat/x", "sha2", "synchronize"); err != nil {
+		t.Fatal(err)
+	}
+	m.prebuildWG.Wait()
+
+	if got := blocking.cancelled.Load(); got != 1 {
+		t.Fatalf("cancelled builds = %d, want 1", got)
+	}
+	if len(be.builds) != 1 {
+		t.Fatalf("finished builds = %+v, want one (sha2)", be.builds)
+	}
+	if e, _ := m.Get(5); e.SHA != "sha2" {
+		t.Fatalf("sha = %s, want sha2", e.SHA)
+	}
+}
+
+// blockingBuild's first Build blocks until it is cancelled; later ones finish.
+type blockingBuild struct {
+	*fakeBackend
+	started   chan struct{}
+	once      sync.Once
+	cancelled atomic.Int32
+}
+
+func (b *blockingBuild) Build(ctx context.Context, spec engine.Spec) error {
+	first := false
+	b.once.Do(func() { first = true })
+	if first {
+		close(b.started)
+		<-ctx.Done()
+		b.cancelled.Add(1)
+		return ctx.Err()
+	}
+	return b.fakeBackend.Build(ctx, spec)
+}
