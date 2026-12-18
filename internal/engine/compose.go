@@ -32,6 +32,12 @@ func (c *Compose) baseArgs(spec Spec) []string {
 	return args
 }
 
+func (c *Compose) Build(ctx context.Context, spec Spec) error {
+	args := append(c.baseArgs(spec), "build")
+	_, err := c.run.Run(ctx, spec.WorkingDir, spec.Env, "docker", args...)
+	return err
+}
+
 func (c *Compose) Up(ctx context.Context, spec Spec) error {
 	args := append(c.baseArgs(spec), "up", "-d", "--build", "--remove-orphans")
 	_, err := c.run.Run(ctx, spec.WorkingDir, spec.Env, "docker", args...)

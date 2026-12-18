@@ -86,6 +86,12 @@ type Config struct {
 	// starts), which is the default and matches pre-feature behaviour.
 	Profiles []string `yaml:"profiles"`
 
+	// Prebuild builds a PR's images in the background as soon as a webhook
+	// reports the PR opened or pushed to, without starting anything. The first
+	// visit then finds the images in the build cache and only has to start
+	// containers. Builds run one at a time. Off by default.
+	Prebuild bool `yaml:"prebuild"`
+
 	// Lite optionally defines a reduced stack variant for PRs whose diff is
 	// confined to a subset of the repo (e.g. frontend-only). See Lite.
 	Lite *Lite `yaml:"lite"`

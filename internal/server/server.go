@@ -10,6 +10,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/hauxir/suprcow/internal/auth"
 	"github.com/hauxir/suprcow/internal/config"
@@ -41,6 +42,9 @@ type Server struct {
 	webhookSecret []byte
 	auth          *auth.GitHub
 	comment       func(ctx context.Context, pr int, body string) error
+
+	// spawning holds the PRs with an EnsureUp underway (see trigger).
+	spawning sync.Map
 }
 
 // New builds a Server, compiling the host matcher from the config.
@@ -190,7 +194,14 @@ func (s *Server) trigger(pr int) {
 	if e, ok := s.mgr.Get(pr); ok && e.Status == env.StatusStarting {
 		return
 	}
+	// The status alone can't tell: while a webhook build holds the PR's lock the
+	// env is still pending, and each reload of the waiting page would queue
+	// another EnsureUp behind it.
+	if _, busy := s.spawning.LoadOrStore(pr, struct{}{}); busy {
+		return
+	}
 	go func() {
+		defer s.spawning.Delete(pr)
 		if _, err := s.mgr.EnsureUp(context.Background(), pr); err != nil {
 			log.Printf("ensure up pr=%d: %v", pr, err)
 		}

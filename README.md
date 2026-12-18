@@ -50,7 +50,8 @@ PR lifecycle + bring-your-own-compose."*
      └─────────────────────────────┘
 ```
 
-1. A `pull_request` webhook tells suprcow a PR exists (it records it — no build).
+1. A `pull_request` webhook tells suprcow a PR exists (it records it; nothing starts, and
+   nothing is built unless `prebuild` is on).
 2. The first request to `pr-123.preview.example.com` triggers a checkout of that
    PR's SHA, renders config, `docker compose -p myapp-pr-123 up -d`, and waits for
    your health gates — showing a branded waiting page meanwhile.
@@ -135,6 +136,7 @@ Open a PR, visit its URL, watch it boot.
 | `comment_on_pr` | post/update a comment with the preview URL on the PR (default **true**; needs Pull requests: Write) |
 | `profiles` | docker compose profiles to activate for every stack (passed as `COMPOSE_PROFILES`). Gate heavy services behind a profile, list it here, and omit it from `lite.profiles` to drop them in the lite variant. Empty = every service starts (default) |
 | `lite` | reduced stack variant for PRs whose diff stays within a subset of the repo (e.g. frontend-only) — see [Lite variant](#lite-variant-frontend-only-prs) |
+| `prebuild` | build a PR's images in the background as soon as a webhook reports it opened or pushed to, without starting anything, so the first visit only has to start containers (default **false**). One build runs at a time; a newer push cancels the build of the SHA it replaces |
 | `idle_timeout` | inactivity before a stack is stopped (volumes kept) |
 | `max_running` | hard cap on running stacks; LRU-evict beyond it |
 | `auth` | access gate (**on by default**): `disabled`, `provider`, `repo`, `allow` (`collaborators`/`org-members`), `org`, `cookie_domain`, `share_links` (see [Sharing with outsiders](#sharing-with-outsiders)) |
