@@ -51,7 +51,12 @@ const defaultHealthTimeout = 120 * time.Second
 func (m *Manager) waitHealthy(ctx context.Context, e *env.Environment) error {
 	for svc, hc := range m.effHealth(e) {
 		alias := serviceAlias(m.project, e.PR, svc)
-		if err := m.ready(ctx, alias, hc); err != nil {
+		start := time.Now()
+		err := m.ready(ctx, alias, hc)
+		// Gates run one after another, so each time is the wait added after the
+		// gates before it passed.
+		log.Printf("health pr=%d service=%s: %s", e.PR, svc, roundDur(time.Since(start)))
+		if err != nil {
 			return fmt.Errorf("service %s: %w", svc, err)
 		}
 	}
